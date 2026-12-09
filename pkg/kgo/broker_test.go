@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -701,4 +702,317 @@ func TestIssue1505(t *testing.T) {
 			t.Fatalf("%s retrying on a retired broker: error = %v, want %v", kmsg.NameForKey(req.Key()), err, context.DeadlineExceeded)
 		}
 	}
+}
+
+type postCloseLogger struct {
+	closed    atomic.Bool
+	afterLogs atomic.Int32
+}
+
+func (*postCloseLogger) Level() LogLevel { return LogLevelDebug }
+func (l *postCloseLogger) Log(LogLevel, string, ...any) {
+	if l.closed.Load() {
+		l.afterLogs.Add(1)
+	}
+}
+
+type blockingReadErrHook struct {
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (h *blockingReadErrHook) OnBrokerRead(_ BrokerMetadata, _ int16, _ int, _, _ time.Duration, err error) {
+	if err != nil {
+		h.once.Do(func() { close(h.entered) })
+		<-h.release
+	}
+}
+
+func TestCloseWaitsForWorkers(t *testing.T) {
+	t.Parallel()
+
+	t.Run("active_dial", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			dialEntered = make(chan struct{})
+			releaseDial = make(chan struct{})
+			dialExited  = make(chan struct{})
+			once        sync.Once
+			logger      = new(postCloseLogger)
+		)
+		cl, err := NewClient(
+			SeedBrokers("127.0.0.1:1"),
+			ConsumeTopics("foo"),
+			WithLogger(logger),
+			Dialer(func(context.Context, string, string) (net.Conn, error) {
+				var first bool
+				once.Do(func() {
+					first = true
+					close(dialEntered)
+				})
+				if first {
+					defer close(dialExited)
+				}
+				<-releaseDial
+				return nil, errors.New("dial boom")
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-dialEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dialer was not entered")
+		}
+
+		closed := make(chan struct{})
+		go func() {
+			cl.Close()
+			logger.closed.Store(true)
+			close(closed)
+		}()
+
+		select {
+		case <-closed:
+			close(releaseDial)
+			<-dialExited
+			t.Fatal("Close returned while dialer was still blocked")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseDial)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not return after dialer was released")
+		}
+		<-dialExited
+		if n := logger.afterLogs.Load(); n != 0 {
+			t.Fatalf("got %d log calls after Close returned", n)
+		}
+	})
+
+	t.Run("retired_broker", func(t *testing.T) {
+		t.Parallel()
+
+		var (
+			seed1Entered = make(chan struct{})
+			releaseSeed1 = make(chan struct{})
+			seed1Exited  = make(chan struct{})
+			once         sync.Once
+			logger       = new(postCloseLogger)
+		)
+		cl, err := NewClient(
+			SeedBrokers("127.0.0.1:1"),
+			ConsumeTopics("foo"),
+			WithLogger(logger),
+			Dialer(func(_ context.Context, _, host string) (net.Conn, error) {
+				if host == "127.0.0.1:1" {
+					var first bool
+					once.Do(func() {
+						first = true
+						close(seed1Entered)
+					})
+					if first {
+						defer close(seed1Exited)
+					}
+					<-releaseSeed1
+				}
+				return nil, errors.New("dial boom")
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		select {
+		case <-seed1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("seed 1 dialer was not entered")
+		}
+
+		// Retiring seed 1 via UpdateSeedBrokers must not block on the
+		// in-flight dial, even though a later Close must wait for it.
+		updated := make(chan error, 1)
+		go func() { updated <- cl.UpdateSeedBrokers("127.0.0.1:2") }()
+		select {
+		case err := <-updated:
+			if err != nil {
+				t.Fatalf("UpdateSeedBrokers: %v", err)
+			}
+		case <-time.After(time.Second):
+			close(releaseSeed1)
+			t.Fatal("UpdateSeedBrokers blocked on retired seed's in-flight dial")
+		}
+
+		closed := make(chan struct{})
+		go func() {
+			cl.Close()
+			logger.closed.Store(true)
+			close(closed)
+		}()
+
+		select {
+		case <-closed:
+			close(releaseSeed1)
+			<-seed1Exited
+			t.Fatal("Close returned while retired seed dialer was still blocked")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(releaseSeed1)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not return after retired seed dialer was released")
+		}
+		<-seed1Exited
+		if n := logger.afterLogs.Load(); n != 0 {
+			t.Fatalf("got %d log calls after Close returned", n)
+		}
+	})
+
+	t.Run("active_read", func(t *testing.T) {
+		t.Parallel()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		reqOnWire := make(chan struct{})
+		var reqOnce sync.Once
+		go func() {
+			for {
+				conn, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					version, corr, err := readReq(conn)
+					if err != nil {
+						return
+					}
+					resp := kmsg.NewPtrApiVersionsResponse()
+					resp.Version = version
+					for _, keyMax := range [][2]int16{{3, 9}, {18, 4}} { // metadata, api versions
+						k := kmsg.NewApiVersionsResponseApiKey()
+						k.ApiKey = keyMax[0]
+						k.MaxVersion = keyMax[1]
+						resp.ApiKeys = append(resp.ApiKeys, k)
+					}
+					if err := writeResp(conn, corr, resp); err != nil {
+						return
+					}
+					if _, _, err := readReq(conn); err != nil {
+						return
+					}
+					reqOnce.Do(func() { close(reqOnWire) })
+					io.Copy(io.Discard, conn)
+				}(conn)
+			}
+		}()
+
+		logger := new(postCloseLogger)
+		readHook := &blockingReadErrHook{
+			entered: make(chan struct{}),
+			release: make(chan struct{}),
+		}
+		cl, err := NewClient(
+			SeedBrokers(ln.Addr().String()),
+			DisableClientMetrics(),
+			WithLogger(logger),
+			WithHooks(readHook),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		reqCtx, reqCancel := context.WithCancel(context.Background())
+		defer reqCancel()
+		go cl.SeedBrokers()[0].Request(reqCtx, kmsg.NewPtrMetadataRequest())
+
+		select {
+		case <-reqOnWire:
+		case <-time.After(5 * time.Second):
+			t.Fatal("metadata request did not reach broker")
+		}
+
+		closed := make(chan struct{})
+		go func() {
+			cl.Close()
+			logger.closed.Store(true)
+			close(closed)
+		}()
+
+		select {
+		case <-readHook.entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not interrupt in-flight response read")
+		}
+
+		select {
+		case <-closed:
+			close(readHook.release)
+			t.Fatalf("Close returned while handleResps was still running")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		close(readHook.release)
+		select {
+		case <-closed:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close did not return after handleResps read hook released")
+		}
+		if n := logger.afterLogs.Load(); n != 0 {
+			t.Fatalf("got %d log calls after Close returned", n)
+		}
+	})
+
+	t.Run("concurrent_close", func(t *testing.T) {
+		t.Parallel()
+
+		for range 25 {
+			logger := new(postCloseLogger)
+			cl, err := NewClient(
+				SeedBrokers("127.0.0.1:1"),
+				ConsumeTopics("foo"),
+				WithLogger(logger),
+				Dialer(func(context.Context, string, string) (net.Conn, error) {
+					runtime.Gosched()
+					return nil, errors.New("dial boom")
+				}),
+			)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			var callers sync.WaitGroup
+			for range 4 {
+				callers.Add(1)
+				go func() {
+					defer callers.Done()
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Millisecond)
+					defer cancel()
+					cl.SeedBrokers()[0].Request(ctx, kmsg.NewPtrMetadataRequest())
+					cl.ForceMetadataRefresh()
+					_ = cl.UpdateSeedBrokers("127.0.0.1:2")
+				}()
+			}
+			runtime.Gosched()
+			cl.Close()
+			logger.closed.Store(true)
+			callers.Wait()
+
+			if n := logger.afterLogs.Load(); n != 0 {
+				t.Fatalf("got %d log calls after Close returned", n)
+			}
+		}
+	})
 }
