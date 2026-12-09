@@ -704,6 +704,8 @@ func TestIssue1505(t *testing.T) {
 	}
 }
 
+// postCloseLogger counts log calls that arrive after the test marks the client
+// closed, catching worker goroutines that outlive Close.
 type postCloseLogger struct {
 	closed    atomic.Bool
 	afterLogs atomic.Int32
@@ -716,6 +718,8 @@ func (l *postCloseLogger) Log(LogLevel, string, ...any) {
 	}
 }
 
+// blockingReadErrHook pauses handleResps inside OnBrokerRead when Close closes
+// the socket, right before readResponse and handleResp log the read error.
 type blockingReadErrHook struct {
 	entered chan struct{}
 	release chan struct{}
@@ -729,16 +733,49 @@ func (h *blockingReadErrHook) OnBrokerRead(_ BrokerMetadata, _ int16, _ int, _, 
 	}
 }
 
+// assertCloseWaitsFor starts cl.Close in the background, verifies Close stays
+// blocked while release is open, then closes release and verifies Close
+// finishes with no further log calls.
+func assertCloseWaitsFor(t *testing.T, cl *Client, logger *postCloseLogger, release chan struct{}, what string) {
+	t.Helper()
+
+	closed := make(chan struct{})
+	go func() {
+		cl.Close()
+		logger.closed.Store(true)
+		close(closed)
+	}()
+
+	select {
+	case <-closed:
+		close(release)
+		t.Fatalf("Close returned while %s was still running", what)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("Close did not return after %s finished", what)
+	}
+	if n := logger.afterLogs.Load(); n != 0 {
+		t.Fatalf("got %d log calls after Close returned", n)
+	}
+}
+
 func TestCloseWaitsForWorkers(t *testing.T) {
 	t.Parallel()
 
+	// ConsumeTopics triggers an immediate metadata dial on handleReqs. Hold
+	// the dialer open across Close so handleReqs tries to log its dial
+	// warning during teardown; Close must wait for handleReqs to finish.
 	t.Run("active_dial", func(t *testing.T) {
 		t.Parallel()
 
 		var (
 			dialEntered = make(chan struct{})
 			releaseDial = make(chan struct{})
-			dialExited  = make(chan struct{})
 			once        sync.Once
 			logger      = new(postCloseLogger)
 		)
@@ -747,14 +784,7 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			ConsumeTopics("foo"),
 			WithLogger(logger),
 			Dialer(func(context.Context, string, string) (net.Conn, error) {
-				var first bool
-				once.Do(func() {
-					first = true
-					close(dialEntered)
-				})
-				if first {
-					defer close(dialExited)
-				}
+				once.Do(func() { close(dialEntered) })
 				<-releaseDial
 				return nil, errors.New("dial boom")
 			}),
@@ -769,40 +799,19 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			t.Fatal("dialer was not entered")
 		}
 
-		closed := make(chan struct{})
-		go func() {
-			cl.Close()
-			logger.closed.Store(true)
-			close(closed)
-		}()
-
-		select {
-		case <-closed:
-			close(releaseDial)
-			<-dialExited
-			t.Fatal("Close returned while dialer was still blocked")
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		close(releaseDial)
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close did not return after dialer was released")
-		}
-		<-dialExited
-		if n := logger.afterLogs.Load(); n != 0 {
-			t.Fatalf("got %d log calls after Close returned", n)
-		}
+		assertCloseWaitsFor(t, cl, logger, releaseDial, "dialer")
 	})
 
+	// UpdateSeedBrokers retires seed 1 while its dial is still blocked:
+	// retiring must return right away (stopForever cannot block live seed
+	// updates), and a subsequent Close must still wait for the retired
+	// seed's handleReqs goroutine even though seed 1 is no longer in seeds.
 	t.Run("retired_broker", func(t *testing.T) {
 		t.Parallel()
 
 		var (
 			seed1Entered = make(chan struct{})
 			releaseSeed1 = make(chan struct{})
-			seed1Exited  = make(chan struct{})
 			once         sync.Once
 			logger       = new(postCloseLogger)
 		)
@@ -812,14 +821,7 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			WithLogger(logger),
 			Dialer(func(_ context.Context, _, host string) (net.Conn, error) {
 				if host == "127.0.0.1:1" {
-					var first bool
-					once.Do(func() {
-						first = true
-						close(seed1Entered)
-					})
-					if first {
-						defer close(seed1Exited)
-					}
+					once.Do(func() { close(seed1Entered) })
 					<-releaseSeed1
 				}
 				return nil, errors.New("dial boom")
@@ -835,8 +837,6 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			t.Fatal("seed 1 dialer was not entered")
 		}
 
-		// Retiring seed 1 via UpdateSeedBrokers must not block on the
-		// in-flight dial, even though a later Close must wait for it.
 		updated := make(chan error, 1)
 		go func() { updated <- cl.UpdateSeedBrokers("127.0.0.1:2") }()
 		select {
@@ -849,33 +849,14 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			t.Fatal("UpdateSeedBrokers blocked on retired seed's in-flight dial")
 		}
 
-		closed := make(chan struct{})
-		go func() {
-			cl.Close()
-			logger.closed.Store(true)
-			close(closed)
-		}()
-
-		select {
-		case <-closed:
-			close(releaseSeed1)
-			<-seed1Exited
-			t.Fatal("Close returned while retired seed dialer was still blocked")
-		case <-time.After(50 * time.Millisecond):
-		}
-
-		close(releaseSeed1)
-		select {
-		case <-closed:
-		case <-time.After(5 * time.Second):
-			t.Fatal("Close did not return after retired seed dialer was released")
-		}
-		<-seed1Exited
-		if n := logger.afterLogs.Load(); n != 0 {
-			t.Fatalf("got %d log calls after Close returned", n)
-		}
+		assertCloseWaitsFor(t, cl, logger, releaseSeed1, "retired seed dialer")
 	})
 
+	// Establish a connection, write a produce request that the server never
+	// answers so handleResps is blocked reading, then call Close. Close
+	// kills the socket and wakes the read; blockingReadErrHook pauses
+	// handleResps before it logs the read error so we can verify Close
+	// waits for handleResps too.
 	t.Run("active_read", func(t *testing.T) {
 		t.Parallel()
 
@@ -885,41 +866,18 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 		}
 		defer ln.Close()
 
-		reqOnWire := make(chan struct{})
-		var reqOnce sync.Once
 		go func() {
 			for {
 				conn, err := ln.Accept()
 				if err != nil {
 					return
 				}
-				go func(conn net.Conn) {
-					defer conn.Close()
-					version, corr, err := readReq(conn)
-					if err != nil {
-						return
-					}
-					resp := kmsg.NewPtrApiVersionsResponse()
-					resp.Version = version
-					for _, keyMax := range [][2]int16{{3, 9}, {18, 4}} { // metadata, api versions
-						k := kmsg.NewApiVersionsResponseApiKey()
-						k.ApiKey = keyMax[0]
-						k.MaxVersion = keyMax[1]
-						resp.ApiKeys = append(resp.ApiKeys, k)
-					}
-					if err := writeResp(conn, corr, resp); err != nil {
-						return
-					}
-					if _, _, err := readReq(conn); err != nil {
-						return
-					}
-					reqOnce.Do(func() { close(reqOnWire) })
-					io.Copy(io.Discard, conn)
-				}(conn)
+				go serveApiVersions(conn, func() {})
 			}
 		}()
 
 		logger := new(postCloseLogger)
+		produced := make(produceWriteHook, 1)
 		readHook := &blockingReadErrHook{
 			entered: make(chan struct{}),
 			release: make(chan struct{}),
@@ -928,7 +886,7 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 			SeedBrokers(ln.Addr().String()),
 			DisableClientMetrics(),
 			WithLogger(logger),
-			WithHooks(readHook),
+			WithHooks(produced, readHook),
 		)
 		if err != nil {
 			t.Fatal(err)
@@ -936,14 +894,16 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 
 		reqCtx, reqCancel := context.WithCancel(context.Background())
 		defer reqCancel()
-		go cl.SeedBrokers()[0].Request(reqCtx, kmsg.NewPtrMetadataRequest())
+		go cl.SeedBrokers()[0].Request(reqCtx, kmsg.NewPtrProduceRequest())
 
 		select {
-		case <-reqOnWire:
+		case <-produced:
 		case <-time.After(5 * time.Second):
-			t.Fatal("metadata request did not reach broker")
+			t.Fatal("produce request was not written")
 		}
 
+		// Start Close, wait until the closed socket wakes handleResps
+		// into readHook, then check Close is still waiting on it.
 		closed := make(chan struct{})
 		go func() {
 			cl.Close()
@@ -960,7 +920,7 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 		select {
 		case <-closed:
 			close(readHook.release)
-			t.Fatalf("Close returned while handleResps was still running")
+			t.Fatal("Close returned while handleResps was still running")
 		case <-time.After(50 * time.Millisecond):
 		}
 
@@ -968,13 +928,16 @@ func TestCloseWaitsForWorkers(t *testing.T) {
 		select {
 		case <-closed:
 		case <-time.After(5 * time.Second):
-			t.Fatal("Close did not return after handleResps read hook released")
+			t.Fatal("Close did not return after handleResps finished")
 		}
 		if n := logger.afterLogs.Load(); n != 0 {
 			t.Fatalf("got %d log calls after Close returned", n)
 		}
 	})
 
+	// Hammer Request, ForceMetadataRefresh, and UpdateSeedBrokers while
+	// Close runs to exercise the workerGroup tryAdd/wait boundary under
+	// -race and verify nothing logs after Close returns.
 	t.Run("concurrent_close", func(t *testing.T) {
 		t.Parallel()
 
