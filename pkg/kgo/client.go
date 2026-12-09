@@ -100,6 +100,7 @@ type Client struct {
 	blockingMetadataFnCh chan func()
 	metawait             metawait
 	metadone             chan struct{}
+	workers              workerGroup
 
 	metaCache struct {
 		mu     xsync.Mutex
@@ -621,7 +622,9 @@ func NewClient(opts ...Opt) (*Client, error) {
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
 	go cl.updateMetadataLoop()
+	cl.workers.tryAdd()
 	go cl.reapConnectionsLoop()
+	cl.workers.tryAdd()
 	go cl.pushMetrics()
 
 	return cl, nil
@@ -1489,6 +1492,14 @@ func (cl *Client) close(ctx context.Context) (rerr error) {
 	// drained, because draining a fetch is what decrements an "active"
 	// fetch. PollFetches with `nil` is instant.
 	cl.PollFetches(nil)
+
+	// Wait for per-broker request/response/discard workers (including on
+	// brokers retired before Close) and the reap and metrics loops so no
+	// client goroutine logs, runs hooks, or touches SASL state after Close
+	// returns. Waiting here rather than in stopForever avoids deadlocking
+	// rebootstrapMisrouted (which calls stopForever from handleReqs) and
+	// avoids stalling live metadata or seed updates on slow dials.
+	cl.workers.wait()
 
 	for _, s := range cl.cfg.sasls {
 		if closing, ok := s.(sasl.ClosingMechanism); ok {
@@ -2780,6 +2791,10 @@ func (cl *Client) UpdateSeedBrokers(addrs ...string) error {
 
 	// We lock to guard against concurrently updating seeds.
 	cl.brokersMu.Lock()
+	if cl.stopBrokers {
+		cl.brokersMu.Unlock()
+		return nil
+	}
 	old := cl.loadSeeds()
 	cl.anySeedIdx = cl.randomSeedIdx(len(seedBrokers))
 	cl.seeds.Store(seedBrokers)
